@@ -91,7 +91,9 @@ export default function SettingsPeople() {
               </td>
               <td>{p.is_manager ? <span className="tag t-ok">Yes</span> : <span className="st-dim">No</span>}</td>
               <td><AdminCell p={p} /></td>
-              <td>{p.active ? <span className="tag t-ok">Active</span> : <span className="tag t-dr">Deactivated</span>}</td>
+              <td>{!p.active ? <span className="tag t-dr">Deactivated</span>
+                : p.invited ? <span className="tag t-wt">Invited</span>
+                : <span className="tag t-ok">Active</span>}</td>
               <td className="st-nowrap st-dim">{when(p.last_login)}</td>
               <td>
                 <div className="st-acts">
@@ -303,7 +305,7 @@ function ManagePerson({ meAdmin, person, onClose, onDone }) {
   return (
     <Dialog title={p.full_name} sub={p.email} onClose={onClose} wide>
       <dl className="st-facts" style={{ marginTop: 14 }}>
-        <dt>Status</dt><dd>{p.active ? "Active" : "Deactivated"}</dd>
+        <dt>Status</dt><dd>{!p.active ? "Deactivated" : p.invited ? "Invited, not joined yet" : "Active"}</dd>
         <dt>Manager</dt><dd>{p.is_manager ? "Yes" : "No"}</dd>
         <dt>Administrator</dt><dd>{p.is_admin || (p.settings_access || []).length ? "Yes" : "No"}</dd>
         <dt>Settings</dt><dd>{accessWords(p) || "None"}</dd>
@@ -393,13 +395,13 @@ function ManagePerson({ meAdmin, person, onClose, onDone }) {
 
       {!locked && !p.is_me ? (
       <div className="dlg-sec">
-        <h4>Set-Password Link</h4>
+        <h4>{p.invited ? "Invitation" : "Set-Password Link"}</h4>
         <Msg tone="ok">{link.ok}</Msg>
         <Msg tone="bad">{link.bad}</Msg>
         <div className="dlg-acts">
           <button type="button" className="ap-act" disabled={link.busy || !p.active} onClick={sendLink}
             title={p.active ? undefined : "Reactivate them first"}>
-            {link.busy ? "Sending…" : "Send Set-Password Link"}
+            {link.busy ? "Sending…" : p.invited ? "Resend Invitation" : "Send Set-Password Link"}
           </button>
         </div>
       </div>

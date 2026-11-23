@@ -114,5 +114,6 @@ def send(u, me, new: bool = False) -> dict:
         return {"ok": False, "says": f"No link was sent. {e} You can set a password for them "
                                      f"instead, and tell them it yourself."}
     security.record_link(u.username, "sent", actor=me.username)
-    return {"ok": True, "says": f"A link was sent to {to}. It works once and expires in "
+    what = "An invitation" if new else "A link"
+    return {"ok": True, "says": f"{what} was sent to {to}. Its link works once and expires in "
                                 f"{hours()} hours."}

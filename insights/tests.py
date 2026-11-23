@@ -8992,6 +8992,35 @@ class SetPasswordLink(TransactionTestCase):
         whats = " | ".join(c["what"] for c in self._ok("changes"))
         self.assertIn("sent a set-password link to ama@test.com", whats)
 
+    def test_someone_who_has_not_joined_is_sent_the_invitation_again(self):
+        """Resend Invitation (23 Nov 2026): an invited person who has not set a password
+        or signed in is sent the invitation again, with a new link; once they have
+        joined, the same button sends a set-password link."""
+        self._mail_on()
+        self._invite()
+        person = next(p for p in self._ok("people") if p["username"] == "ama@test.com")
+        self.assertTrue(person["invited"], "invited, not joined: the list says Invited")
+        with mock.patch("smtplib.SMTP") as smtp:
+            out = self._ok("send_set_password_link", username="ama@test.com")
+        self.assertTrue(out["ok"], out)
+        msg = self._sent(smtp)[0]
+        html = msg.get_body(("html",)).get_content()
+        self.assertIn("has invited you to", html, "the invitation, not a reset")
+        self.assertEqual(msg["To"], "ama@test.com")
+        self.assertIn("sent an invitation to ama@test.com",
+                      " | ".join(c["what"] for c in self._ok("changes")))
+        # the new link works; after it the person has joined
+        path = self._link_in(msg).split("testserver", 1)[1]
+        c, done = self._set(path)
+        self.assertEqual(done.status_code, 302)
+        person = next(p for p in self._ok("people") if p["username"] == "ama@test.com")
+        self.assertFalse(person["invited"])
+        with mock.patch("smtplib.SMTP") as smtp:
+            self._ok("send_set_password_link", username="ama@test.com")
+        html = self._sent(smtp)[0].get_body(("html",)).get_content()
+        self.assertIn("has sent you a link to set your password", html)
+        self.assertNotIn("has invited you", html)
+
     def test_a_mail_failure_is_reported_not_hidden(self):
         import smtplib
         from insights.core.models import EmailLog, SecurityEvent
@@ -9015,7 +9044,7 @@ class SetPasswordLink(TransactionTestCase):
         self.assertEqual(EmailLog.objects.filter(kind="invite", status="Failed").count(), 3)
         self.assertEqual(EmailLog.objects.filter(kind="invite", status="Sent").count(), 0)
         self.assertEqual(SecurityEvent.objects.filter(kind="invite", outcome="failed").count(), 3)
-        self.assertIn("could not send a set-password link to ama@test.com",
+        self.assertIn("could not send an invitation to ama@test.com",
                       " | ".join(c["what"] for c in self._ok("changes")))
         # the fallback: set a password for them instead
         self._ok("reset_password", username="ama@test.com", password="fallback-long-pass-7",

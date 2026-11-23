@@ -171,11 +171,18 @@ def _name(u) -> str:
     return (f"{u.first_name} {u.last_name}".strip()) or u.username
 
 
+def _invited(u) -> bool:
+    return bool(u.is_active) and not u.has_usable_password() and u.last_login is None
+
+
 def _person(u, me) -> dict:
     return {"username": u.username, "email": u.email or u.username, "full_name": _name(u),
             "is_manager": any(g.name == MANAGER for g in u.groups.all()),
             "is_admin": bool(u.is_superuser), "active": bool(u.is_active),
             "has_password": u.has_usable_password(), "last_login": u.last_login,
+            # Invited and not joined yet: no password of their own and never signed in.
+            # Their link is the invitation again (send_set_password_link), not a reset.
+            "invited": _invited(u),
             "joined": u.date_joined, "is_me": u.pk == me.pk,
             "settings_access": _grants(u), "protected": _protected(u),
             # Anyone with Settings access, in any section, is a kind of administrator:
@@ -457,7 +464,8 @@ def reset_password(username: str = "", password: str = "", password2: str = "", 
 def _send_link(me, u, new: bool = False) -> dict:
     from insights.core import invite as _invite
     out = _invite.send(u, me, new=new)
-    _audit(f"{'sent' if out['ok'] else 'could not send'} a set-password link to {u.username}", u)
+    what = "an invitation" if new else "a set-password link"
+    _audit(f"{'sent' if out['ok'] else 'could not send'} {what} to {u.username}", u)
     return out
 
 
@@ -466,13 +474,15 @@ def send_set_password_link(username: str = ""):
     """Email someone a link to set their own password (also how a forgotten one is
     handled). The same rules as reset_password: a delegate may send it to managers only,
     never to an administrator or anyone with Settings access. Their current password
-    keeps working until they use the link. {"ok", "says", "person"}."""
+    keeps working until they use the link. Someone invited who has not joined yet (no
+    password, never signed in) is sent the invitation again, with a new link: the one
+    before may have expired (23 Nov 2026). {"ok", "says", "person"}."""
     me = _require("people")
     u = _get_person(username)
     _may_change(me, u, own_password=True)
     if not u.is_active:
         _say(f"{_name(u)} is deactivated. Reactivate them first.")
-    return {**_send_link(me, u), "person": _person(u, me)}
+    return {**_send_link(me, u, new=_invited(u)), "person": _person(u, me)}
 
 
 # --- Settings access ------------------------------------------------------------------
