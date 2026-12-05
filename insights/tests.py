@@ -8025,7 +8025,7 @@ class BusinessHealthHistory(TransactionTestCase):
         self.assertEqual(weeks[1]["questions"], {})
         self.assertEqual(weeks[-1]["questions"]["score_deliver"]["value"], 85.0)
         # pruning by age keeps the weeks shown
-        self.assertEqual(health.prune(days=60), 1)  # only 1 Sep is older than 60 days
+        self.assertEqual(health.prune(days=60, today=today), 1)  # only 1 Sep is older than 60 days
 
     def test_last_week_delta(self):
         # The latest snapshot against the one nearest seven days before it (5 to 9 days),
@@ -9117,3 +9117,68 @@ class TaskEngineers(SimpleTestCase):
         self.assertEqual((rows["T3"]["status"], rows["T3"]["project_status"], rows["T3"]["is_open"]),
                          ("Open", "Completed", 0))
         self.assertEqual(rows["T1"]["is_open"], 1)
+
+
+class FrappeSixteen(SimpleTestCase):
+    """A business on Frappe v16 (Gigmann from 5 Dec 2026), as v16 answers: aggregate
+    strings refused, and no posting_date on a Period Closing Voucher."""
+
+    class Site:
+        """Answers grouped reads as v16 (sixteen=True) or v14 does, counting requests."""
+
+        def __init__(self, sixteen=True, url="https://v16.test"):
+            self.sixteen, self.base_url, self.asked = sixteen, url, 0
+
+        def get_list(self, doctype, filters=None, fields=None, group_by=None, **kw):
+            self.asked += 1
+            strings = [f for f in fields if isinstance(f, str) and "(" in f]
+            dicts = [f for f in fields if isinstance(f, dict)]
+            if self.sixteen and strings:
+                raise RuntimeError("SQL functions are not allowed as strings in SELECT")
+            if not self.sixteen and dicts:
+                raise RuntimeError("unknown column")
+            if dicts:
+                return [{"status": "Open", "COUNT(`name`)": 46}]
+            return [{"status": "Open", "n": 46}]
+
+    def test_grouped_totals_are_asked_once_in_the_newer_form_once_known(self):
+        from command_center.kpi import live_departments as ld
+        ld.NEW_DIALECT.clear()
+        site = self.Site()
+        aggs = [("count", "name", "n")]
+        self.assertEqual(ld.grouped_read(site, "Project", {}, "status", aggs), [{"status": "Open", "n": 46}])
+        self.assertEqual(site.asked, 2, "the first read learns the dialect: refused, then asked anew")
+        self.assertEqual(ld.grouped_read(site, "Project", {}, "status", aggs), [{"status": "Open", "n": 46}])
+        self.assertEqual(site.asked, 3, "then one request each")
+        old = self.Site(sixteen=False, url="https://v14.test")
+        self.assertEqual(ld.grouped_read(old, "Project", {}, "status", aggs), [{"status": "Open", "n": 46}])
+        self.assertEqual(old.asked, 1, "v14 is asked the older way, once")
+        self.assertNotIn("https://v14.test", ld.NEW_DIALECT)
+        # a site that stops taking the newer form is asked the older way again
+        site.sixteen = False
+        self.assertEqual(ld.grouped_read(site, "Project", {}, "status", aggs), [{"status": "Open", "n": 46}])
+        self.assertNotIn("https://v16.test", ld.NEW_DIALECT)
+
+    def test_the_books_last_closed_on_a_period_end_date(self):
+        import types
+        from command_center.api import statements
+
+        asked = []
+
+        class Conn:
+            def fieldnames(self, doctype):
+                return {"period_start_date", "period_end_date", "transaction_date", "company"}
+
+            def get_list(self, doctype, filters=None, fields=None, order_by=None, limit=None):
+                asked.append((filters, fields, order_by))
+                if "posting_date" in str(filters) + str(fields) + str(order_by):
+                    raise RuntimeError("Field not permitted in query: posting_date")
+                return [{"period_end_date": "2025-12-31"}]
+
+        ctx = types.SimpleNamespace(conn=Conn(), company="Gigmann Medical Supplies Ltd")
+        with mock.patch.object(statements, "_pl_run", side_effect=statements.Setup({})):
+            statements.profit_since_closing(ctx, "2026-11-30")
+        filters, fields, order_by = asked[0]
+        self.assertEqual(fields, ["period_end_date"])
+        self.assertEqual(order_by, "period_end_date desc")
+        self.assertEqual(filters["period_end_date"], ["<=", "2026-11-30"])

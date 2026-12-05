@@ -416,9 +416,9 @@ def record_all():
                              message=frappe.get_traceback())
 
 
-def prune(days: int = KEEP_DAYS) -> int:
-    """Snapshots older than `days` (default 400) are dropped."""
-    cutoff = frappe.utils.getdate(frappe.utils.today()) - _dt.timedelta(days=int(days))
+def prune(days: int = KEEP_DAYS, today=None) -> int:
+    """Snapshots older than `days` (default 400) before today are dropped."""
+    cutoff = frappe.utils.getdate(today or frappe.utils.today()) - _dt.timedelta(days=int(days))
     old = frappe.get_all(DOCTYPE, filters={"day": ["<", cutoff]}, pluck="name", limit=100000)
     if old:
         frappe.db.delete(DOCTYPE, {"name": ["in", old]})
