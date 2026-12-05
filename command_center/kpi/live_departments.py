@@ -87,17 +87,25 @@ def grouped(r, doctype, filters, group_by, aggs, parent=None):
     return grouped_read(r.conn, doctype, filters, group_by, aggs, parent=parent)
 
 
+# The sites known to refuse the older aggregate strings (Frappe v16, Gigmann from 5 Dec
+# 2026): asked in the newer form straight away, instead of a refused request first on every
+# grouped read. Kept for the life of the process; a site that stops taking the newer form
+# is asked the older way again.
+NEW_DIALECT = set()
+
+
 def grouped_read(conn, doctype, filters, group_by, aggs, parent=None, limit=100000):
     """grouped(), straight on a connector: the one place the two aggregate dialects are
     spoken (ingest reads the ledger with it as the system; the screens through grouped)."""
     groups = [g.strip() for g in group_by.split(",") if g.strip()]
-    old = groups + [f"{fn}({field}) as {alias}" for fn, field, alias in aggs]
-    try:
+    site = getattr(conn, "base_url", None) or getattr(conn, "name", None)
+
+    def older():
+        old = groups + [f"{fn}({field}) as {alias}" for fn, field, alias in aggs]
         return conn.get_list(doctype, filters=filters, fields=old, group_by=group_by,
                              limit=limit, parent_doctype=parent) or []
-    except Exception as e:
-        if is_down(e):
-            raise
+
+    def newer():
         new = groups + [{fn.upper(): field} for fn, field, _ in aggs]
         rows = conn.get_list(doctype, filters=filters, fields=new, group_by=group_by,
                              limit=limit, parent_doctype=parent) or []
@@ -108,6 +116,19 @@ def grouped_read(conn, doctype, filters, group_by, aggs, parent=None, limit=1000
                 got[alias] = row.get(f"{fn.upper()}(`{field}`)", row.get(f"{fn.upper()}({field})"))
             out.append(got)
         return out
+
+    first, then = (newer, older) if site in NEW_DIALECT else (older, newer)
+    try:
+        return first()
+    except Exception as e:
+        if is_down(e):
+            raise
+        rows = then()
+        if then is newer:
+            NEW_DIALECT.add(site)
+        else:
+            NEW_DIALECT.discard(site)
+        return rows
 
 
 def num(v) -> float:

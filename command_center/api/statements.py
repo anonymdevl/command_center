@@ -820,15 +820,21 @@ def profit_since_closing(ctx, at) -> dict | None:
     posted wrongly, entries outside every fiscal year, a finance book on one side only."""
     getdate = frappe.utils.getdate
     at = getdate(at)
+    # The last day a voucher closed the books: its Period End Date where the site has one
+    # (v15 on; v16 has no posting_date on a Period Closing Voucher), else its posting date
+    # (v14, which closed on the date it was posted). Asked for as posting_date on v16, the
+    # read failed and this check quietly stopped (5 Dec 2026, Gigmann on v16).
+    known = getattr(ctx.conn, "fieldnames", lambda _d: None)("Period Closing Voucher") or ()
+    when = "period_end_date" if "period_end_date" in known else "posting_date"
     try:
         closed = ctx.conn.get_list("Period Closing Voucher",
                                    filters={"docstatus": 1, "company": ctx.company,
-                                            "posting_date": ["<=", str(at)]},
-                                   fields=["posting_date"], order_by="posting_date desc", limit=1)
+                                            when: ["<=", str(at)]},
+                                   fields=[when], order_by=f"{when} desc", limit=1)
     except Exception:
         return None
-    if closed and closed[0].get("posting_date"):
-        start = getdate(frappe.utils.add_days(closed[0]["posting_date"], 1))
+    if closed and closed[0].get(when):
+        start = getdate(frappe.utils.add_days(closed[0][when], 1))
     else:
         years = ctx.fiscal_years()
         if not years:
