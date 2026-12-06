@@ -303,6 +303,7 @@ def source_figures(business_code: str, as_of) -> dict:
     -- the read-only service account every load uses -- so like is compared with like.
     Reads only, every one an aggregate or a count, except the open sales orders, whose
     undelivered value has to be worked out per order."""
+    from command_center.ingest.apps import HELPDESK_TICKET, installed
     from command_center.ingest.company import scoped
     from command_center.ingest.operations import CLOSED_ORDER
     from command_center.kpi.live_departments import grouped_read
@@ -329,7 +330,9 @@ def source_figures(business_code: str, as_of) -> dict:
         "stock_lines": count("Bin"),
         "employees_active": count("Employee", {"status": "Active"}),
         "tasks": count("Task"),
-        "cases": count("Issue"),
+        # ERPNext's Issues, and Frappe Helpdesk's tickets where the business has Helpdesk.
+        "cases": count("Issue") + (count(HELPDESK_TICKET) if installed(conn, HELPDESK_TICKET)
+                                   else 0),
     }
     for party_type, sign, pay in (("Customer", 1, "Receive"), ("Supplier", -1, "Pay")):
         gl = grouped_read(conn, "GL Entry", {"is_cancelled": 0, "party_type": party_type},

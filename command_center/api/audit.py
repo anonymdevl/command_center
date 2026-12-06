@@ -59,7 +59,7 @@ LINES = (
     ("stock_lines", "Bin Records (Item and Warehouse)", "count", "fact_stock_balance", ("Bin",)),
     ("employees_active", "Active Employees", "count", "fact_person", ("Employee",)),
     ("tasks", "Tasks", "count", "fact_task", ("Task",)),
-    ("cases", "Customer issues", "count", "fact_case", ("Issue",)),
+    ("cases", "Customer issues", "count", "fact_case", ("Issue", "HD Ticket")),
 )
 # Money agrees to the cent; the ledger lines are a sum of per-party balances each kept to
 # the cent, so they may differ by half a cent a party.

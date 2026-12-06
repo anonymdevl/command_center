@@ -29,6 +29,12 @@ CLOSED_TASK = {"Completed", "Cancelled", "Template"}
 # projects among the records to tidy).
 CLOSED_PROJECT = {"Completed", "Cancelled"}
 CLOSED_CASE = {"Closed", "Resolved"}
+# Frappe Helpdesk (v16's separate customer-service app): a ticket is finished when its
+# status's category is Resolved (Helpdesk 1.x keeps it on the ticket as status_category);
+# on a Helpdesk without categories, when its status is Resolved or Closed.
+TICKET_FIELDS = ["name", "modified", "subject", "status", "status_category", "priority",
+                 "ticket_type", "customer", "raised_by", "opening_date", "resolution_date",
+                 "_assign"]
 
 
 def _paged(conn, doctype, fields, filters, limit=None, order_by="modified asc"):
@@ -247,9 +253,13 @@ def wait(opened, resolved, is_open, as_of) -> dict:
 
 
 class CaseIngestor(Ingestor):
+    """Customer cases: ERPNext's own Issues, and Frappe Helpdesk's tickets where the
+    business uses Helpdesk (apps.py). One row per document, each saying which it is
+    (src_doctype), so an issue and a ticket that share a number never replace or remove
+    each other."""
     fact = "fact_case"
     source_doctype = "Issue"
-    deletable = ("Issue", {}, {})
+    deletable = ("Issue", {"src_doctype": "Issue"}, {})
     aged_by = ("opening_date", "resolution_date", "is_open")
 
     def age(self, row, as_of):
@@ -304,7 +314,77 @@ class CaseIngestor(Ingestor):
                 "is_open": is_open,
                 "is_assigned": 1 if who else 0,
             })
+        rows += self._tickets(conn, filters, limit, as_of)
+        self._batch = {(r.get("src_doctype") or "Issue", r["src_name"]) for r in rows}
         return rows
+
+    def _tickets(self, conn, filters, limit, as_of) -> list[dict]:
+        """Frappe Helpdesk's tickets, as cases, where the business has Helpdesk."""
+        from command_center.ingest.apps import HELPDESK_TICKET, installed
+        if not installed(conn, HELPDESK_TICKET):
+            return []
+        rows = []
+        for t in _paged(conn, HELPDESK_TICKET, TICKET_FIELDS, filters, limit):
+            status = t.get("status") or ""
+            category = t.get("status_category") or ""
+            done = category == "Resolved" if category else status in CLOSED_CASE
+            is_open = 0 if done else 1
+            opened = t.get("opening_date")
+            resolved = getdate(t["resolution_date"]) if t.get("resolution_date") else None
+            who = _first_assignee(t.get("_assign"))
+            rows.append({
+                "src_doctype": HELPDESK_TICKET,
+                "src_name": str(t["name"]),
+                "src_modified": t["modified"],
+                "src_docstatus": 0,
+                "subject": (t.get("subject") or "")[:140],
+                "status": status,
+                "priority": t.get("priority"),
+                "issue_type": t.get("ticket_type"),
+                "customer": t.get("customer"),
+                "raised_by": t.get("raised_by"),
+                "assigned_to": who,
+                "opening_date": opened,
+                "resolution_date": resolved,
+                "as_of_date": getdate(as_of),
+                **wait(opened, resolved, is_open, as_of),
+                "is_open": is_open,
+                "is_assigned": 1 if who else 0,
+            })
+        return rows
+
+    def deleted(self, conn, business_code) -> set:
+        """Issues and tickets with rows here that their site no longer has, each as
+        (doctype, name)."""
+        from command_center.ingest.apps import HELPDESK_TICKET, installed
+        gone = {("Issue", n) for n in super().deleted(conn, business_code)}
+        if installed(conn, HELPDESK_TICKET):
+            kept = self.deletable
+            try:
+                self.deletable = (HELPDESK_TICKET, {"src_doctype": HELPDESK_TICKET}, {})
+                gone |= {(HELPDESK_TICKET, n) for n in super().deleted(conn, business_code)}
+            finally:
+                self.deletable = kept
+        return gone
+
+    def _purge(self, business_code: str, src_names: set):
+        """This batch's rows, and the documents gone, removed by doctype and name."""
+        from collections import defaultdict
+        batch = getattr(self, "_batch", set())
+        by = defaultdict(set)
+        for n in src_names:
+            if isinstance(n, tuple):
+                by[n[0]].add(n[1])
+                continue
+            kinds = {d for d, name in batch if name == n} or {"Issue"}
+            for d in kinds:
+                by[d].add(n)
+        for doctype, names in by.items():
+            names = sorted(names)
+            for i in range(0, len(names), 5000):
+                frappe.db.delete(self.target, {"business_code": business_code,
+                                               "src_doctype": doctype,
+                                               "src_name": ["in", names[i:i + 5000]]})
 
 
 def _chunks(names, size=300):

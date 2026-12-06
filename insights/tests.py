@@ -323,7 +323,13 @@ class FakeERPNext:
             return self.answer(m, body)
         return call
 
+    # v16's separate apps (Helpdesk, Frappe CRM) are not installed on this business: their
+    # doctypes are answered as a site without them answers, "DocType ... not found".
+    ABSENT = ("HD Ticket", "CRM Lead", "CRM Deal")
+
     def answer(self, m, p):
+        if p.get("doctype") in self.ABSENT and m.startswith("frappe.client."):
+            return _R(404, {"message": f"DocType {p.get('doctype')} not found"})
         if m == "frappe.desk.query_report.get_script":
             name = p.get("report_name")
             return _R(200, {"message": {"script": TB_SCRIPT if name == "Trial Balance" else FS_SCRIPT,
@@ -9228,3 +9234,95 @@ class KeptFieldsAfterAnUpgrade(TransactionTestCase):
         with self.assertRaises(RequestRefused):
             conn.get_list("Issue", fields=["name", "resolution_date"])
         self.assertEqual(len(self.asked), 1, "nothing kept to forget: no second try")
+
+
+class SeparatedApps(TransactionTestCase):
+    """v16's separate apps (6 Dec 2026): Frappe Helpdesk's tickets are customer cases
+    beside ERPNext's Issues, and Frappe CRM's leads and deals join the sales funnel,
+    wherever a business has them; a site without them is read exactly as before."""
+
+    databases = {"default", "aux"}
+
+    class Site:
+        """A business's ERPNext: Issues always; Helpdesk tickets (numbered names, as the
+        site sends them) when it has Helpdesk."""
+
+        def __init__(self, helpdesk=True):
+            self.code, self.name, self.helpdesk = "biz", "Biz", helpdesk
+            self.issues = [{"name": "12", "status": "Open", "subject": "Printer down",
+                            "opening_date": "2026-12-01", "modified": "2026-12-01 10:00:00"},
+                           {"name": "ISS-2026-00002", "status": "Closed", "subject": "Login",
+                            "opening_date": "2026-11-20", "modified": "2026-11-21 10:00:00"}]
+            self.tickets = [{"name": 12, "status": "Replied", "status_category": "Paused",
+                             "subject": "Invoice copy", "opening_date": "2026-12-02",
+                             "modified": "2026-12-02 10:00:00", "ticket_type": "Account & Billing",
+                             "customer": "Ridge"},
+                            {"name": 13, "status": "Closed", "status_category": "Resolved",
+                             "subject": "Training", "opening_date": "2026-11-25",
+                             "resolution_date": "2026-11-26 09:00:00",
+                             "modified": "2026-11-26 09:00:00"}]
+
+        def _rows(self, doctype):
+            if doctype == "Issue":
+                return self.issues
+            if doctype == "HD Ticket" and self.helpdesk:
+                return self.tickets
+            from command_center.connectors.base import RequestRefused
+            raise RequestRefused(f"Biz returned HTTP 404 (DocType {doctype} not found)")
+
+        def get_count(self, doctype, filters=None):
+            return len(self._rows(doctype))
+
+        def get_list(self, doctype, filters=None, fields=None, limit=None, **kw):
+            rows = self._rows(doctype)
+            if isinstance(filters, dict) and isinstance(filters.get("name"), list):
+                rows = [r for r in rows if str(r["name"]) in map(str, filters["name"][1])]
+            return [{f: r.get(f) for f in (fields or ["name"])} for r in rows]
+
+    def _load(self, site, full=True, since=None):
+        from command_center.ingest.operations import CaseIngestor
+        from insights.compat import run_as
+        with run_as("Administrator"):
+            return CaseIngestor().load(site, since=since, as_of="2026-12-05", full=full)
+
+    def _cases(self):
+        import frappe
+        from command_center.facts.schema import FACTS
+        return {(r.src_doctype, r.src_name): r for r in frappe.get_all(
+            FACTS["fact_case"], filters={"business_code": "biz"},
+            fields=["src_doctype", "src_name", "is_open", "issue_type", "customer", "status"])}
+
+    def test_tickets_are_cases_beside_issues_each_once(self):
+        site = self.Site()
+        self._load(site)
+        cases = self._cases()
+        self.assertEqual(sorted(cases), [("HD Ticket", "12"), ("HD Ticket", "13"),
+                                         ("Issue", "12"), ("Issue", "ISS-2026-00002")])
+        self.assertEqual(cases[("HD Ticket", "12")].is_open, 1, "Replied is a paused ticket: open")
+        self.assertEqual(cases[("HD Ticket", "13")].is_open, 0, "its category says Resolved")
+        self.assertEqual(cases[("HD Ticket", "12")].issue_type, "Account & Billing")
+        # an incremental load: ticket 13 deleted on the site, issue 12 changed. The issue
+        # and the ticket that share the number 12 are each kept, once.
+        site.tickets = site.tickets[:1]
+        site.issues[0]["status"] = "Replied"
+        self._load(site, full=False, since="2026-12-01 00:00:00")
+        cases = self._cases()
+        self.assertEqual(sorted(cases), [("HD Ticket", "12"), ("Issue", "12"),
+                                         ("Issue", "ISS-2026-00002")])
+
+    def test_a_site_without_helpdesk_is_read_as_before(self):
+        self._load(self.Site(helpdesk=False))
+        self.assertEqual(sorted(self._cases()), [("Issue", "12"), ("Issue", "ISS-2026-00002")])
+
+    def test_installed_tells_absent_from_refused(self):
+        from command_center.connectors.base import RemotePermissionDenied
+        from command_center.ingest.apps import installed
+        self.assertTrue(installed(self.Site(), "HD Ticket"))
+        self.assertFalse(installed(self.Site(helpdesk=False), "HD Ticket"))
+        refusing = self.Site()
+
+        def refuse(doctype, filters=None):
+            raise RemotePermissionDenied("Biz refused this.", doctype=doctype, status=403)
+        refusing.get_count = refuse
+        with self.assertRaises(RemotePermissionDenied, msg="installed but refused: said, not hidden"):
+            installed(refusing, "HD Ticket")
