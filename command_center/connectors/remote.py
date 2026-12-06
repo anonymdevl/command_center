@@ -305,9 +305,38 @@ class RemoteConnector(BusinessConnector):
     # -- reads -------------------------------------------------------------
     def get_list(self, doctype, filters=None, fields=None, limit=20,
                  order_by=None, group_by=None, parent_doctype=None):
-        """frappe.client.get_list, paged.
+        """frappe.client.get_list, paged (_get_list).
 
-        Up to `limit` rows, asked for PAGE at a time with limit_start and a pause
+        A site that refuses a field by name may have been upgraded since its field list
+        was kept (fieldnames, six hours): Gigmann's move to v16 on 5 Dec 2026 left the
+        kept v14 list in place, the platform asked Issue for resolution_date, which v16
+        calls sla_resolution_date, and every customer-issue figure failed. The kept list
+        is then forgotten and the read asked once more by the site's current names. A
+        field the site really does not have is refused again, and that refusal stands."""
+        args = (doctype, filters, fields, limit, order_by, group_by, parent_doctype)
+        try:
+            return self._get_list(*args)
+        except RequestRefused as e:
+            words = str(e)
+            if not ("Field not permitted" in words or "Unknown column" in words):
+                raise
+            if not self.forget_fields(doctype):
+                raise
+            return self._get_list(*args)
+
+    def forget_fields(self, doctype) -> bool:
+        """Forget the kept field list of a doctype; True when there was one to forget."""
+        key = f"cc:fields:{getattr(self, 'code', '') or self.name}:{doctype}"
+        cache = frappe.cache() if callable(getattr(frappe, "cache", None)) else None
+        if not cache or cache.get_value(key) is None:
+            return False
+        cache.delete_value(key)
+        self.__dict__.get("_metas", {}).pop(doctype, None)
+        return True
+
+    def _get_list(self, doctype, filters=None, fields=None, limit=20,
+                  order_by=None, group_by=None, parent_doctype=None):
+        """Up to `limit` rows, asked for PAGE at a time with limit_start and a pause
         between pages. A grouped read is one request: its rows are groups, not
         records, and there are few of them. frappe.client.get_list takes the parent
         doctype as `parent`.

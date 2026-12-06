@@ -9182,3 +9182,49 @@ class FrappeSixteen(SimpleTestCase):
         self.assertEqual(fields, ["period_end_date"])
         self.assertEqual(order_by, "period_end_date desc")
         self.assertEqual(filters["period_end_date"], ["<=", "2026-11-30"])
+
+
+class KeptFieldsAfterAnUpgrade(TransactionTestCase):
+    databases = {"default", "aux"}
+    """A site upgraded while its field list was kept (Gigmann to v16, 5 Dec 2026): the
+    refused read forgets the kept list and asks again by the site's current names."""
+
+    def _conn(self):
+        import types
+        from command_center.connectors.remote import RemoteConnector
+        biz = types.SimpleNamespace(business_code="gms", business_name="Gigmann", currency="GHS",
+                                    site_url="https://gms.test", name="Gigmann")
+        conn = RemoteConnector(biz, acting_user="m@x")
+        conn.code = "gms"
+        self.asked = []
+
+        def call(method, params=None, **k):
+            self.asked.append(list((params or {}).get("fields") or []))
+            if "resolution_date" in ((params or {}).get("fields") or []):
+                from command_center.connectors.base import RequestRefused
+                raise RequestRefused("Gigmann returned HTTP 417 (frappe.exceptions.DataError: "
+                                     "Field not permitted in query: resolution_date)")
+            return [{"name": "ISS-1", "sla_resolution_date": "2026-12-01"}]
+        conn._call = call
+        conn.get_meta = lambda dt_: {"fields": [{"fieldname": f} for f in
+                                                ("subject", "status", "sla_resolution_date")]}
+        return conn
+
+    def test_a_stale_field_list_is_forgotten_and_the_read_asked_again(self):
+        import frappe
+        conn = self._conn()
+        frappe.cache().set_value("cc:fields:gms:Issue", ["subject", "status", "resolution_date"])
+        rows = conn.get_list("Issue", fields=["name", "resolution_date"])
+        self.assertEqual(rows, [{"name": "ISS-1", "resolution_date": "2026-12-01"}],
+                         "asked by v16's name, handed back by the one asked for")
+        self.assertEqual(self.asked, [["name", "resolution_date"], ["name", "sla_resolution_date"]])
+
+    def test_a_field_the_site_does_not_have_is_still_refused(self):
+        import frappe
+        from command_center.connectors.base import RequestRefused
+        conn = self._conn()
+        frappe.cache().delete_value("cc:fields:gms:Issue")
+        conn.fieldnames = lambda dt_: None      # cannot tell: the read goes out as written
+        with self.assertRaises(RequestRefused):
+            conn.get_list("Issue", fields=["name", "resolution_date"])
+        self.assertEqual(len(self.asked), 1, "nothing kept to forget: no second try")
