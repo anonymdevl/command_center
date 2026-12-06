@@ -1346,22 +1346,33 @@ def _month(v) -> str:
 def sales_funnel(ctx):
     """Enquiries, opportunities, quotations and orders, over the whole history. Orders
     are the loaded fact (every submitted sales order); the rest are counted live."""
+    from command_center.ingest.apps import CRM_DEAL, CRM_LEAD, installed
     r = ctx.reader()
-    leads = r.count("Lead")
-    opps = r.count("Opportunity")
+    # ERPNext's Leads and Opportunities, and Frappe CRM's leads and deals where the business
+    # has Frappe CRM (v16's separate CRM app): different records, each counted once.
+    leads, opps = r.count("Lead"), r.count("Opportunity")
+    crm_leads = r.count(CRM_LEAD) if installed(r, CRM_LEAD) else 0
+    crm_deals = r.count(CRM_DEAL) if installed(r, CRM_DEAL) else 0
     quotes = _guarded(ctx, "Quotation", {"docstatus": 1}, ["base_grand_total"])
     orders = ctx.rows("fact_sales_order", ["base_grand_total"], lambda t: [t.src_docstatus == 1])
     q_val = sum(_num(x.get("base_grand_total")) for x in quotes)
     o_val = sum(_num(x["base_grand_total"]) for x in orders)
     site = ctx.site()
 
-    def seen(n):
-        return "Not used at all" if not n else f"{n:,} in the whole system"
+    def seen(erp, crm):
+        if not erp and not crm:
+            return "Not used at all"
+        if erp and crm:
+            return f"{erp:,} in ERPNext, {crm:,} in Frappe CRM"
+        return f"{erp + crm:,} in the whole system"
+
+    def where(erp, crm, app, crm_path):
+        return f"{site}/crm/{crm_path}" if crm > erp else f"{site}/app/{app}"
     stages = [
-        {"label": "Leads", "count": leads, "note": seen(leads),
-         "drill": {"href": f"{site}/app/lead"}},
-        {"label": "Opportunities", "count": opps, "note": seen(opps),
-         "drill": {"href": f"{site}/app/opportunity"}},
+        {"label": "Leads", "count": leads + crm_leads, "note": seen(leads, crm_leads),
+         "drill": {"href": where(leads, crm_leads, "lead", "leads")}},
+        {"label": "Opportunities", "count": opps + crm_deals, "note": seen(opps, crm_deals),
+         "drill": {"href": where(opps, crm_deals, "opportunity", "deals")}},
         {"label": "Quotations", "count": len(quotes),
          "display": f"{ctx.cur} {_money(q_val)}".strip() if quotes else None,
          "note": f"{len(quotes):,} against {len(orders):,} orders",
@@ -2135,6 +2146,10 @@ def cx_fixed(ctx):
     from command_center.ingest.operations import CLOSED_CASE
     written = _count(ctx, "Issue", {"status": ["in", sorted(CLOSED_CASE)],
                                     "resolution_details": ["is", "set"]})
+    from command_center.ingest.apps import HELPDESK_TICKET, installed
+    if installed(ctx.reader(), HELPDESK_TICKET):
+        written += _count(ctx, HELPDESK_TICKET, {"status": ["in", sorted(CLOSED_CASE)],
+                                                 "resolution_details": ["is", "set"]})
     written = min(written, len(closed))
     rows = [{"label": "Closed saying what fixed it", "value": written, "display": f"{written:,}",
              "tone": "ok"},

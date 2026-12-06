@@ -213,15 +213,17 @@ class Ingestor:
                                   pluck="src_name", distinct=True, limit=10_000_000))
         if not have:
             return set()
-        there = {r["name"] for r in conn.get_list(doctype, filters=dict(src_filters),
-                                                  fields=["name"], limit=10_000_000)}
+        # Names compared as text: a site answers a numbered name (a Helpdesk ticket, 42)
+        # as a number, and the rows here keep it as text.
+        there = {str(r["name"]) for r in conn.get_list(doctype, filters=dict(src_filters),
+                                                       fields=["name"], limit=10_000_000)}
         gone = sorted(have - there)
         # Not among the drafts now, but perhaps submitted since: only what ERPNext does not
         # have under any status is gone.
         for i in range(0, len(gone), 200):
             part = gone[i:i + 200]
-            still = {r["name"] for r in conn.get_list(doctype, filters={"name": ["in", part]},
-                                                      fields=["name"], limit=len(part))}
+            still = {str(r["name"]) for r in conn.get_list(doctype, filters={"name": ["in", part]},
+                                                           fields=["name"], limit=len(part))}
             gone = [n for n in gone if n not in still]
         return set(gone)
 

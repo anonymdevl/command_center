@@ -390,9 +390,15 @@ def tasks_costed(r):
 def cases_past_due(r):
     """Open cases past the resolution time their service level promised."""
     import frappe
+    from command_center.ingest.apps import HELPDESK_TICKET, installed
     from command_center.ingest.operations import CLOSED_CASE
     rows = _read(r, "Issue", {"status": ["not in", sorted(CLOSED_CASE)]},
                  ["name", "status", "resolution_by"])
+    if installed(r, HELPDESK_TICKET):
+        # Helpdesk's tickets too, open by their status's category where they carry one.
+        rows += [t for t in _read(r, HELPDESK_TICKET, {"status": ["not in", sorted(CLOSED_CASE)]},
+                                  ["name", "status", "status_category", "resolution_by"])
+                 if (t.get("status_category") or "Open") != "Resolved"]
     if not rows:
         return 0, "no open cases"
     promised = [x for x in rows if x.get("resolution_by")]
