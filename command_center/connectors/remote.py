@@ -56,6 +56,7 @@ UNCONFIRMED = ("{name}'s ERPNext did not confirm this in time. It may still have
 #
 #     bench --site <site> set-config command_center_remote_page 500
 #     bench --site <site> set-config command_center_remote_pace_ms 250
+REFUSED_SECONDS = 6 * 3600
 PAGE = 500
 PACE_MS = 250
 RETRIES = 3
@@ -150,14 +151,55 @@ class RemoteConnector(BusinessConnector):
         post = write or len(urlencode(data)) > MAX_GET_QUERY
         if write and timeout is None:
             timeout = WRITE_TIMEOUT
+        kept = None if write else self._refusal_key(method, params, headers)
+        if kept:
+            said = _cache_get(kept)
+            if said:
+                raise RemotePermissionDenied(said[0], doctype=said[1] or None, status=403)
         r = None
         started = time.perf_counter()
         try:
             r = self._send(url, headers, data, post, write, timeout, method=method)
         finally:
             _count(started)
-        return self._answer(r, whole, doctype=(params or {}).get("doctype"), write=write,
-                            method=method)
+        try:
+            return self._answer(r, whole, doctype=(params or {}).get("doctype"), write=write,
+                                method=method)
+        except RemotePermissionDenied as e:
+            if kept and getattr(e, "status", None) == 403:
+                _cache_set(kept, [str(e), getattr(e, "doctype", None) or ""], REFUSED_SECONDS)
+            raise
+
+    # -- refusals remembered ------------------------------------------------
+    # From v16 a site writes every refused read into its own Error Log, under the read
+    # key's user. The platform asks the same reads on a clock (the security watch every
+    # half hour, panels as they refresh), so one record type the key may not read became
+    # hundreds of entries a day in the business's log (Gigmann, 7 Dec 2026: ~400 a day
+    # under its read account). A read refused by permission (403) is therefore answered
+    # from memory for REFUSED_SECONDS -- the same request, by the same key: method,
+    # record type, document, fields and the fields its filters name, never the filter
+    # values -- and asked again after that. forget_refusals() drops them at once, for
+    # a person who has just granted the read (Run Checks Now, Load Now).
+    def _refusal_key(self, method, params, headers) -> str | None:
+        import hashlib
+
+        p = params or {}
+        cred = (headers or {}).get("Authorization", "")
+        sig = json.dumps([
+            method, p.get("doctype"), p.get("name"), p.get("fieldname"), p.get("parent"),
+            sorted(_names(p.get("fields"))), sorted(_filter_names(p.get("filters"))),
+            sorted(_filter_names(p.get("or_filters"))), p.get("report_name"),
+            hashlib.sha256(cred.encode()).hexdigest()[:16],
+        ], default=str)
+        code = getattr(self, "code", "") or self.name
+        era = _cache_get(f"cc:refused-era:{code}") or 0
+        return f"cc:refused:{code}:{era}:{hashlib.sha256(sig.encode()).hexdigest()[:24]}"
+
+    def forget_refusals(self) -> None:
+        """Ask every refused read again on its next turn (a permission was granted)."""
+        code = getattr(self, "code", "") or self.name
+        key = f"cc:refused-era:{code}"
+        _cache_set(key, (_cache_get(key) or 0) + 1, 30 * 86400)
 
     def _send(self, url, headers, data, post, write, timeout, method=None):
         import time
@@ -842,3 +884,51 @@ def _plain(v):
     if isinstance(v, decimal.Decimal):
         return float(v)
     return str(v)
+
+
+def _cache():
+    return frappe.cache() if callable(getattr(frappe, "cache", None)) else None
+
+
+def _cache_get(key):
+    try:
+        c = _cache()
+        return c.get_value(key) if c else None
+    except Exception:  # noqa: BLE001 -- a cache fault only means the read is asked
+        return None
+
+
+def _cache_set(key, value, seconds):
+    try:
+        c = _cache()
+        if c:
+            c.set_value(key, value, expires_in_sec=seconds)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _names(fields) -> list:
+    """The field names of a request's `fields` (a list, or its JSON)."""
+    if isinstance(fields, str):
+        try:
+            fields = json.loads(fields)
+        except ValueError:
+            return [fields]
+    return [str(f) for f in (fields or [])]
+
+
+def _filter_names(filters) -> list:
+    """The fields a request's filters name, without their values (which move with the
+    clock: "modified after", "since"), so a refusal is the same request each time."""
+    if isinstance(filters, str):
+        try:
+            filters = json.loads(filters)
+        except ValueError:
+            return []
+    if isinstance(filters, dict):
+        return [str(k) for k in filters]
+    out = []
+    for f in filters or []:
+        if isinstance(f, (list, tuple)) and f:
+            out.append(str(f[1] if len(f) >= 4 else f[0]))
+    return out

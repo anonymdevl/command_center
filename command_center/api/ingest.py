@@ -30,6 +30,8 @@ def run(fact: str | None = None, business_code: str | None = None,
         frappe.throw("No business is registered yet. Add one under Connected Business.")
     # Building a derived table is a system act. See BusinessConnector.as_system.
     conn = connector_for(code).as_system()
+    # A person asked: reads refused earlier are asked again (a permission may be new).
+    getattr(conn, "forget_refusals", lambda: None)()
     full = frappe.parse_json(full) if isinstance(full, str) else bool(full)
     with business_lock(code) as got:
         if not got:

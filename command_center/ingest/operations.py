@@ -14,6 +14,7 @@ from __future__ import annotations
 import frappe
 from frappe.utils import date_diff, flt, getdate
 
+from command_center.connectors.base import RemotePermissionDenied
 from command_center.ingest import order_lines
 from command_center.ingest.base import Ingestor, lateness_bucket, require_fields
 
@@ -314,7 +315,12 @@ class CaseIngestor(Ingestor):
                 "is_open": is_open,
                 "is_assigned": 1 if who else 0,
             })
-        rows += self._tickets(conn, filters, limit, as_of)
+        try:
+            rows += self._tickets(conn, filters, limit, as_of)
+        except RemotePermissionDenied:
+            # Helpdesk is there but the read key may not read its tickets: the issues
+            # still load (the live figures say what to grant), the tickets kept stay.
+            pass
         self._batch = {(r.get("src_doctype") or "Issue", r["src_name"]) for r in rows}
         return rows
 
@@ -358,7 +364,11 @@ class CaseIngestor(Ingestor):
         (doctype, name)."""
         from command_center.ingest.apps import HELPDESK_TICKET, installed
         gone = {("Issue", n) for n in super().deleted(conn, business_code)}
-        if installed(conn, HELPDESK_TICKET):
+        try:
+            tickets = installed(conn, HELPDESK_TICKET)
+        except RemotePermissionDenied:
+            tickets = False   # refused: nothing is taken for gone
+        if tickets:
             kept = self.deletable
             try:
                 self.deletable = (HELPDESK_TICKET, {"src_doctype": HELPDESK_TICKET}, {})
