@@ -40,6 +40,26 @@ def _field_names(model) -> set:
     return {f.name for f in model._meta.concrete_fields} | {f.attname for f in model._meta.concrete_fields}
 
 
+def _date_only(model) -> set:
+    """The model's date columns (a day, no time of day)."""
+    from django.db import models as m
+    return {f.name for f in model._meta.concrete_fields
+            if isinstance(f, m.DateField) and not isinstance(f, m.DateTimeField)}
+
+
+def _as_day(v):
+    """A day for a date column, from a date and time too: ERPNext v16 made some date
+    fields date-and-time (Task's expected start and end, 2026), so a site upgraded
+    under the platform sends "2024-04-22 00:00:00" where it sent "2024-04-22", and the
+    whole load was refused (Gigmann, 6 Dec 2026). The day is what the column keeps."""
+    import datetime as _d
+    if isinstance(v, _d.datetime):
+        return v.date()
+    if isinstance(v, str) and len(v) > 10 and v[4:5] == "-" and v[10:11] in (" ", "T"):
+        return v[:10]
+    return v
+
+
 # --- whose businesses ----------------------------------------------------------------
 # Every read of a table that has a business_code column, by anyone who may not see every
 # business, is limited here to the businesses they may see -- through get_all, get_value,
@@ -440,12 +460,13 @@ class Database:
         model = model_for(doctype)
         names = _field_names(model)
         keep = [i for i, f in enumerate(fields) if f in names]
+        days = _date_only(model)
         from insights.compat.utils import now_datetime
         from insights.compat.state import local
         stamp = now_datetime()
         objs = []
         for row in values:
-            kw = {fields[i]: row[i] for i in keep}
+            kw = {fields[i]: (_as_day(row[i]) if fields[i] in days else row[i]) for i in keep}
             kw.setdefault("creation", stamp)
             kw.setdefault("modified", stamp)
             kw.setdefault("owner", local.user)

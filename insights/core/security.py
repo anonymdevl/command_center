@@ -692,7 +692,7 @@ def run_watch(business_code: str = ""):
     if cache.get(key):
         _say("The checks ran less than two minutes ago. Wait a moment and try again.")
     cache.set(key, 1, timeout=120)
-    out = w.run(business_code=str(business_code or "")[:140] or None)
+    out = w.run(business_code=str(business_code or "")[:140] or None, fresh=True)
     return {"ok": True, "says": w.summary_words(out), "result": out}
 
 

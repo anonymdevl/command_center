@@ -9326,3 +9326,126 @@ class SeparatedApps(TransactionTestCase):
         refusing.get_count = refuse
         with self.assertRaises(RemotePermissionDenied, msg="installed but refused: said, not hidden"):
             installed(refusing, "HD Ticket")
+
+
+class QuietOnTheSite(TransactionTestCase):
+    """From v16 a site writes every refused read into its own Error Log, under the read
+    key's user (Gigmann, 7 Dec 2026: ~400 a day). The platform asks a refused read once
+    per six hours, does not ask for a separated app's doctype where the site's own app
+    list says the app is not there, and still loads what it may read. And a date field
+    v16 turned into a date and time (Task's expected start and end) loads as its day."""
+
+    databases = {"default", "aux"}
+
+    def setUp(self):
+        import frappe
+        for k in ("cc:apps:biz", "cc:apps:gms", "cc:refused-era:gms"):
+            frappe.cache().delete_value(k)
+
+    # -- refusals remembered -------------------------------------------------------
+    def _conn(self):
+        import types
+        from command_center.connectors.remote import RemoteConnector
+        biz = types.SimpleNamespace(business_code="gms", business_name="Gigmann", currency="GHS",
+                                    site_url="https://gms.test", name="Gigmann", status="Active")
+        conn = RemoteConnector(biz, acting_user="m@x")
+        conn.code = "gms"
+        conn._headers = lambda for_write=False: {"Authorization": "token k:s"}
+        self.sent = []
+
+        def send(url, headers, data, post, write, timeout, method=None):
+            self.sent.append((method, data.get("doctype")))
+            if data.get("doctype") == "Warranty Claim":
+                return _R(403, {"exc_type": "PermissionError", "exception":
+                                "frappe.exceptions.PermissionError: Insufficient Permission "
+                                "for <strong>Warranty Claim</strong>"})
+            return _R(200, {"message": 3})
+        conn._send = send
+        return conn
+
+    def test_a_refused_read_is_asked_once_and_said_again_from_memory(self):
+        from command_center.connectors.base import RemotePermissionDenied
+        conn = self._conn()
+        for _ in range(3):
+            with self.assertRaises(RemotePermissionDenied) as said:
+                conn.get_count("Warranty Claim", {"modified": [">", f"2026-12-0{_ + 1}"]})
+            self.assertEqual(said.exception.doctype, "Warranty Claim")
+        self.assertEqual(self.sent.count(("frappe.client.get_count", "Warranty Claim")), 1,
+                         "the same read, whatever its filter values, goes to the site once")
+        self.assertEqual(conn.get_count("Issue", {}), 3, "what may be read is read")
+        conn.forget_refusals()
+        with self.assertRaises(RemotePermissionDenied):
+            conn.get_count("Warranty Claim", {})
+        self.assertEqual(self.sent.count(("frappe.client.get_count", "Warranty Claim")), 2,
+                         "after forget_refusals (a person granted it) it is asked again")
+
+    # -- separated apps by the site's app list -------------------------------------
+    class Site(SeparatedApps.Site):
+        """v16 as Gigmann answers: the key's role access is checked before the doctype is
+        looked for, so a doctype the site does not have is refused, not "not found"."""
+
+        def __init__(self, apps, helpdesk=True, tickets_refused=False):
+            super().__init__(helpdesk=helpdesk)
+            self.apps, self.tickets_refused, self.asked = apps, tickets_refused, []
+            self.conn = self
+
+        def _call(self, method, params=None, **k):
+            self.asked.append(method)
+            return {a: {"version": "16.0.0"} for a in self.apps}
+
+        def _rows(self, doctype):
+            self.asked.append(doctype)
+            if doctype == "HD Ticket" and (self.tickets_refused or not self.helpdesk):
+                from command_center.connectors.base import RemotePermissionDenied
+                raise RemotePermissionDenied("Biz refused this.", doctype=doctype, status=403)
+            return super()._rows(doctype)
+
+    def test_an_app_the_site_does_not_list_is_not_asked_for(self):
+        from command_center.ingest.apps import installed
+        site = self.Site(["frappe", "erpnext", "crm"], helpdesk=False)
+        self.assertFalse(installed(site, "HD Ticket"))
+        self.assertNotIn("HD Ticket", site.asked, "no refused read written into its log")
+        import frappe
+        frappe.cache().delete_value("cc:apps:biz")   # the app list is kept per business
+        self.assertTrue(installed(self.Site(["frappe", "erpnext", "helpdesk"]), "HD Ticket"))
+
+    def test_refused_tickets_do_not_stop_the_issues(self):
+        from command_center.ingest.operations import CaseIngestor
+        from insights.compat import run_as
+        site = self.Site(["frappe", "erpnext", "helpdesk"], tickets_refused=True)
+        with run_as("Administrator"):
+            CaseIngestor().load(site, as_of="2026-12-05", full=True)
+        import frappe
+        from command_center.facts.schema import FACTS
+        got = sorted((r.src_doctype, r.src_name) for r in frappe.get_all(
+            FACTS["fact_case"], filters={"business_code": "biz"}, fields=["src_doctype", "src_name"]))
+        self.assertEqual(got, [("Issue", "12"), ("Issue", "ISS-2026-00002")])
+
+    # -- a date that became a date and time ----------------------------------------
+    def test_a_date_sent_with_a_time_loads_as_its_day(self):
+        import frappe
+        from command_center.facts.schema import FACTS
+        from command_center.ingest.operations import TaskIngestor
+        from insights.compat import run_as
+
+        class Site(TaskEngineers.Site):
+            code, name = "biz", "Biz"
+
+            def get_list(self, doctype, filters=None, fields=None, **kw):
+                rows = super().get_list(doctype, filters=filters, fields=fields, **kw)
+                if doctype == "Task":
+                    for r in rows:
+                        if "exp_start_date" in r:
+                            r["exp_start_date"] = "2024-04-22 00:00:00"
+                            r["exp_end_date"] = "2024-05-03 00:00:00"
+                        if "modified" in r:
+                            r["modified"] = "2026-11-01 10:00:00"
+                return rows
+
+        with run_as("Administrator"):
+            TaskIngestor().load(Site(), as_of="2026-11-18", full=True)
+        rows = frappe.get_all(FACTS["fact_task"], filters={"business_code": "biz"},
+                              fields=["src_name", "exp_start_date", "exp_end_date"])
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({str(r.exp_start_date) for r in rows}, {"2024-04-22"})
+        self.assertEqual({str(r.exp_end_date) for r in rows}, {"2024-05-03"})

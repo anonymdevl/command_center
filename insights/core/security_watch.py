@@ -527,7 +527,7 @@ def _businesses(code=None):
     return list(q.order_by("business_name"))
 
 
-def run_business(b) -> dict:
+def run_business(b, fresh: bool = False) -> dict:
     from command_center.connectors.registry import connector_for
     from insights.core.models import SecurityCheck
     code = b.business_code
@@ -539,6 +539,10 @@ def run_business(b) -> dict:
             _store(code, c, "error", str(e)[:300])
             out["checks"][c] = "error"
         return out
+    if fresh:
+        # A person pressed Run Checks Now, perhaps after granting a read: ask the
+        # refused reads again rather than answer them from memory (connectors/remote.py).
+        getattr(conn, "forget_refusals", lambda: None)()
     try:
         reads_as = conn._call("frappe.auth.get_logged_user")
     except RemotePermissionDenied:
@@ -594,11 +598,11 @@ def run_business(b) -> dict:
     return out
 
 
-def run(business_code=None) -> list:
+def run(business_code=None, fresh: bool = False) -> list:
     out = []
     for b in _businesses(business_code):
         try:
-            out.append(run_business(b))
+            out.append(run_business(b, fresh=fresh))
         except Exception:  # noqa: BLE001 -- one business's fault never stops the others
             frappe.log_error(title=f"Security watch: {b.business_code}",
                              message=frappe.get_traceback())
