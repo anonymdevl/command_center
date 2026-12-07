@@ -2374,6 +2374,9 @@ class NoAccessIsNotFailed(TransactionTestCase):
             return caught.exception
         e = self._with(RefusingERPNext({"Issue Type"}), read)
         self.assertEqual((e.doctype, e.status), ("Issue Type", 403))
+        # later, the key revoked: a refusal kept from before is forgotten first, as Load
+        # Now does (connectors/remote.py keeps a 403 for six hours, never a 401)
+        self._with(FakeERPNext(), lambda: connector_for(code).forget_refusals())
         e = self._with(RefusingERPNext({"Issue Type"}, status=401), read)
         self.assertEqual(e.status, 401)
         # a request that names no doctype: the site's own words name it
@@ -2401,7 +2404,10 @@ class NoAccessIsNotFailed(TransactionTestCase):
         self.assertNotIn("could not be read", json.dumps(fig))
         self.assertFalse(live.complete(out), "asked again next time: access may be granted")
         self.assertEqual(ConnectedBusiness.objects.get().status, "Active", "refused is not down")
-        # a revoked key: the key, not a record type, is what to fix
+        # a revoked key: the key, not a record type, is what to fix (the 403 kept from
+        # above forgotten first, as Load Now does)
+        from command_center.connectors.registry import connector_for
+        self._with(FakeERPNext(), lambda: connector_for(code).forget_refusals())
         out = self._with(RefusingERPNext({"Issue Type"}, status=401),
                          lambda: live.compute(["cases_equipment_down"], code, side_by_side=False))
         st = out["cases_equipment_down"]["data_status"]
